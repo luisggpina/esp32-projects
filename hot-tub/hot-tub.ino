@@ -184,6 +184,9 @@ enum : uint8_t { BIG_PUMP, CIRC_PUMP, HEATER, SCREEN };  // indices into relays[
 // Purge: if the big pump hasn't run for 4 h, run it for 30 s with the heater off,
 // to keep it from sticking. The heater is left off afterwards. Any command from
 // Hubitat ends a purge: the big pump goes off, and the command runs 1 s later.
+// The circulation pump gets the same purge, without touching the heater (its flow
+// alone doesn't fire the heater), and afterwards goes back to what Hubitat last
+// asked for. Its first purge is 2 h after boot, so the two don't start together.
 const uint32_t PURGE_IDLE_MS = 4UL * 60 * 60 * 1000;
 const uint32_t PURGE_GAP_MS  = 2000;   // heater off -> big pump on
 const uint32_t PURGE_RUN_MS  = 30000;
@@ -423,6 +426,9 @@ static void safety_task(void *arg) {
   enum { PURGE_IDLE, PURGE_GAP, PURGE_RUN } purge = PURGE_IDLE;
   uint32_t purgeAt = 0;             // when the current purge step started
   uint32_t pumpLastOn = millis();   // last time the big pump was seen running
+  bool circPurge = false;           // circulation pump purge running
+  uint32_t circPurgeAt = 0;         // when it started
+  uint32_t circLastOn = millis() - PURGE_IDLE_MS / 2;  // last time the circ pump ran
   uint32_t lastDump = 0;
 
   bool freeze = false;              // freeze protection active
@@ -457,6 +463,11 @@ static void safety_task(void *arg) {
           delay(1000);  // let the pump stop before running the command
         }
         purge = PURGE_IDLE;
+      }
+      if (circPurge && c.relay != SCREEN) {
+        log_i("circ purge: ended by a command");
+        circPurge = false;
+        if (!freeze) setRelay(CIRC_PUMP, circWanted);
       }
       // 5 "on" commands for the screen from Hubitat within 60 s: run probe setup
       if (c.relay == SCREEN && c.on) {
@@ -510,6 +521,19 @@ static void safety_task(void *arg) {
           purge = PURGE_IDLE;
         }
         break;
+    }
+
+    // Circulation pump purge
+    if (relays[CIRC_PUMP].on) circLastOn = now;
+    if (!circPurge && now - circLastOn >= PURGE_IDLE_MS) {
+      log_i("circ purge: circ pump on");
+      setRelay(CIRC_PUMP, true);
+      circPurge = true;
+      circPurgeAt = now;
+    } else if (circPurge && now - circPurgeAt >= PURGE_RUN_MS) {
+      log_i("circ purge: done");
+      circPurge = false;
+      if (!freeze) setRelay(CIRC_PUMP, circWanted);  // freeze protection keeps it on
     }
 
     // Freeze protection, from the outside probe. Before the first snapshot, fs is all
