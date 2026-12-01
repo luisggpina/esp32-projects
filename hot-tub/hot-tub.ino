@@ -25,6 +25,7 @@
  *   10-13  Temperature Measurement, one per entry in probes[]
  *   14-16  On/Off for the big pump, circulation pump and heater (relays[])
  *   17     On/Off for the screen (no relay)
+ *   18     On/Off for maintenance mode (no relay)
  *
  * Wiring:
  *   D2     1-Wire bus for all four DS18B20s, 4.7k pull-up to 3V3
@@ -154,14 +155,16 @@ ZigbeeTempSensor *zbTemps[] = {&zbTemp1, &zbTemp2, &zbTemp3, &zbTemp4};
 static_assert(sizeof(zbTemps) / sizeof(*zbTemps) == sizeof(probes) / sizeof(*probes),
               "need one Zigbee endpoint per probe");
 
-// Outputs: one On/Off endpoint each, endpoints 14-17 (relays[i] -> endpoint 14 + i).
-// The screen (17) has no relay. The pins drive the 4-channel opto-isolated DIN relay board, jumpered for high-level
-// trigger, so HIGH = on, and the relays stay off while the ESP32 is unpowered or
-// resetting. Keep the order in sync with RELAY_NAMES in hubitat_driver.groovy.
+// Outputs: one On/Off endpoint each, endpoints 14-18 (relays[i] -> endpoint 14 + i).
+// The screen (17) and maintenance mode (18) have no relay. The pins drive the
+// 4-channel opto-isolated DIN relay board, jumpered for high-level trigger, so
+// HIGH = on, and the relays stay off while the ESP32 is unpowered or resetting.
+// Keep the order in sync with RELAY_NAMES in hubitat_driver.groovy.
 ZigbeePowerOutlet zbRelay1 = ZigbeePowerOutlet(14);
 ZigbeePowerOutlet zbRelay2 = ZigbeePowerOutlet(15);
 ZigbeePowerOutlet zbRelay3 = ZigbeePowerOutlet(16);
 ZigbeePowerOutlet zbRelay4 = ZigbeePowerOutlet(17);  // screen on/off
+ZigbeePowerOutlet zbRelay5 = ZigbeePowerOutlet(18);  // maintenance mode
 
 struct Relay {
   const char *name;
@@ -170,16 +173,38 @@ struct Relay {
   std::atomic<bool> on;  // current state; written only by the safety task, through setRelay()
 };
 
-const uint8_t NO_PIN = 0xFF;  // an output with no GPIO (the screen)
+const uint8_t NO_PIN = 0xFF;  // an output with no GPIO (screen, maintenance mode)
 
 Relay relays[] = {
   {"Big pump",  D9, &zbRelay1},  // endpoint 14
   {"Circ pump", D8, &zbRelay2},  // endpoint 15
   {"Heater",    D7, &zbRelay3},  // endpoint 16
   {"Screen", NO_PIN, &zbRelay4, true},   // endpoint 17; starts on
+  {"Maintenance", NO_PIN, &zbRelay5},   // endpoint 18; restored from flash at boot
 };
 
-enum : uint8_t { BIG_PUMP, CIRC_PUMP, HEATER, SCREEN };  // indices into relays[], same order
+enum : uint8_t { BIG_PUMP, CIRC_PUMP, HEATER, SCREEN, MAINT };  // indices into relays[], same order
+
+// Maintenance mode, for working on the plumbing: the pumps and heater are turned
+// off and stay off. Hubitat can't turn them on, and the purges and freeze
+// protection don't run (the screen still works). It's kept in flash, so a reboot
+// in the middle of it doesn't start a pump with the fittings apart. Turning it off
+// leaves everything off; freeze protection resumes right away, and the purges an
+// interval later.
+static bool loadMaintenance() {
+  Preferences prefs;
+  prefs.begin("state", false);  // read-write: creates the namespace on first boot
+  bool on = prefs.isKey("maint") && prefs.getBool("maint");
+  prefs.end();
+  return on;
+}
+
+static void saveMaintenance(bool on) {
+  Preferences prefs;
+  prefs.begin("state", false);
+  prefs.putBool("maint", on);
+  prefs.end();
+}
 
 // Purge: if the big pump hasn't run for 4 h, run it for 30 s with the heater off,
 // to keep it from sticking. The heater is left off afterwards. Any command from
@@ -287,7 +312,8 @@ static void spokes(uint8_t cx, uint8_t cy, uint8_t r, uint8_t n, float a) {
 // The status screen. Left: the tub, with the water top temperature large near the
 // surface and the bottom temperature on the floor. Right, top to bottom: outside,
 // circulation pump (a snowflake during freeze protection), big pump, heater with
-// its outlet temperature. Everything that moves advances one step per frame (the
+// its outlet temperature. A wrench in the tub's bottom right corner during
+// maintenance mode. Everything that moves advances one step per frame (the
 // display task draws 4 frames a second), and only while what it shows is running.
 static void drawStatus(const Snapshot &s, uint32_t frame) {
   char buf[12];
@@ -367,6 +393,13 @@ static void drawStatus(const Snapshot &s, uint32_t frame) {
   u8g2.drawStr(110, 60, buf);
 
   u8g2.setDrawColor(1);
+
+  // Maintenance mode: a wrench in the bottom right corner of the tub
+  if (relays[MAINT].on) {
+    u8g2.setFont(u8g2_font_open_iconic_embedded_1x_t);
+    u8g2.drawGlyph(85, 62, 'H');  // 'H' is the wrench in this font
+  }
+
   u8g2.sendBuffer();
 }
 
@@ -385,16 +418,17 @@ static void drawMessage(const char *title, const char *detail, uint32_t frame) {
 }
 
 // Redraws the status screen 4 times a second, so it can animate. The panel is on
-// when Hubitat's screen switch is on, and always during the first pairing and probe
-// setup. Until the first readings arrive it shows the join progress instead: the
-// board can only tell whether it has joined, not what the hub is doing after that.
+// when Hubitat's screen switch is on, and always during the first pairing, probe
+// setup and maintenance mode. Until the first readings arrive it shows the join
+// progress instead: the board can only tell whether it has joined, not what the
+// hub is doing after that.
 static void display_task(void *arg) {
   bool panelOn = true;
   for (uint32_t frame = 0;; frame++) {
     xSemaphoreTake(oledMutex, portMAX_DELAY);
     bool setup = setupActive;  // read under the mutex, so it can't draw over a prompt
     bool joining = pairing && !Zigbee.connected();
-    bool want = relays[SCREEN].on || setup || joining;
+    bool want = relays[SCREEN].on || relays[MAINT].on || setup || joining;
     if (want != panelOn) {
       u8g2.setPowerSave(want ? 0 : 1);
       panelOn = want;
@@ -481,8 +515,24 @@ static void safety_task(void *arg) {
           toggleCount = 0;
         }
       }
-      if (c.relay == CIRC_PUMP) circWanted = c.on;
-      if (freeze && c.relay == CIRC_PUMP && !c.on) {
+      bool maint = relays[MAINT].on;
+      if (c.relay == CIRC_PUMP && !maint) circWanted = c.on;
+      if (c.relay == MAINT) {
+        if (c.on && !maint) {
+          log_w("maintenance mode on: pumps and heater off until it's turned off");
+          setRelay(HEATER, false);
+          setRelay(BIG_PUMP, false);
+          setRelay(CIRC_PUMP, false);
+          circWanted = false;
+        } else if (!c.on && maint) {
+          log_w("maintenance mode off");
+        }
+        if (c.on != maint) saveMaintenance(c.on);
+        setRelay(MAINT, c.on);
+      } else if (maint && c.relay != SCREEN) {  // every pump and heater command ends here
+        if (c.on) log_w("maintenance mode: %s stays off", relays[c.relay].name);
+        setRelay(c.relay, false);    // put the attribute back and tell Hubitat
+      } else if (freeze && c.relay == CIRC_PUMP && !c.on) {
         log_w("freeze protection: circ pump stays on");
         setRelay(CIRC_PUMP, true);   // put the attribute back and tell Hubitat
       } else if (hot && c.relay == BIG_PUMP && c.on) {
@@ -494,7 +544,10 @@ static void safety_task(void *arg) {
     }
 
     uint32_t now = millis();
-    if (relays[BIG_PUMP].on) pumpLastOn = now;
+    bool maint = relays[MAINT].on;
+    // Maintenance mode counts as running for the purges, so they don't start during
+    // it, and the first one after it is a full interval later.
+    if (relays[BIG_PUMP].on || maint) pumpLastOn = now;
 
     // Purge steps
     switch (purge) {
@@ -524,7 +577,7 @@ static void safety_task(void *arg) {
     }
 
     // Circulation pump purge
-    if (relays[CIRC_PUMP].on) circLastOn = now;
+    if (relays[CIRC_PUMP].on || maint) circLastOn = now;
     if (!circPurge && now - circLastOn >= PURGE_IDLE_MS) {
       log_i("circ purge: circ pump on");
       setRelay(CIRC_PUMP, true);
@@ -550,9 +603,10 @@ static void safety_task(void *arg) {
     if (freeze != wasFreeze) {
       if (stale) log_w("freeze protection on (no outside reading for 5 min)");
       else       log_i("freeze protection %s (outside temperature)", freeze ? "on" : "off");
+      if (freeze && maint) log_w("freeze protection: maintenance mode, circ pump stays off");
       if (!freeze) setRelay(CIRC_PUMP, circWanted);  // back to what Hubitat last asked for
     }
-    if (freeze && !relays[CIRC_PUMP].on) setRelay(CIRC_PUMP, true);
+    if (freeze && !maint && !relays[CIRC_PUMP].on) setRelay(CIRC_PUMP, true);
 
     // Over-temperature, from the water top probe
     bool topStale = now - fs.at[P_TOP] >= HOT_STALE_MS;
@@ -896,10 +950,13 @@ void setup() {
     pinMode(relays[r].pin, OUTPUT);
     digitalWrite(relays[r].pin, LOW);
   }
+  relays[MAINT].on = loadMaintenance();  // before the safety task starts
+  if (relays[MAINT].on) log_w("maintenance mode on (kept from before the reboot)");
   zbRelay1.onPowerOutletChange([](bool on) { onRelayChange(0, on); });
   zbRelay2.onPowerOutletChange([](bool on) { onRelayChange(1, on); });
   zbRelay3.onPowerOutletChange([](bool on) { onRelayChange(2, on); });
   zbRelay4.onPowerOutletChange([](bool on) { onRelayChange(3, on); });
+  zbRelay5.onPowerOutletChange([](bool on) { onRelayChange(4, on); });
 
   for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
     zbTemps[p]->setManufacturerAndModel("Espressif", "ZigbeeTempSensor");

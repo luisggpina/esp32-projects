@@ -5,7 +5,8 @@
  *   - Temperature Measurement (0x0402), one endpoint per probe role:
  *       0x0A outside, 0x0B water top, 0x0C water bottom, 0x0D heater outlet
  *   - On/Off (0x0006), one endpoint per output:
- *       0x0E big pump, 0x0F circulation pump, 0x10 heater, 0x11 screen
+ *       0x0E big pump, 0x0F circulation pump, 0x10 heater, 0x11 screen,
+ *       0x12 maintenance mode (pumps and heater stay off; see hot-tub.ino)
  *
  * Creates one child per endpoint, using Hubitat's built-in "Generic Component
  * Temperature Sensor" and "Generic Component Switch" drivers, and routes each
@@ -35,8 +36,8 @@ metadata {
 }
 
 @groovy.transform.Field static final List<Integer> ENDPOINTS = [0x0A, 0x0B, 0x0C, 0x0D]
-@groovy.transform.Field static final List<Integer> RELAY_ENDPOINTS = [0x0E, 0x0F, 0x10, 0x11]
-@groovy.transform.Field static final List<String> RELAY_NAMES = ["big pump", "circ pump", "heater", "screen"]
+@groovy.transform.Field static final List<Integer> RELAY_ENDPOINTS = [0x0E, 0x0F, 0x10, 0x11, 0x12]
+@groovy.transform.Field static final List<String> RELAY_NAMES = ["big pump", "circ pump", "heater", "screen", "maintenance"]
 @groovy.transform.Field static final List<String> PROBE_NAMES = ["outside", "water top", "water bottom", "heater outlet"]
 
 void installed() {
