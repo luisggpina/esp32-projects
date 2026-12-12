@@ -86,7 +86,9 @@ const uint32_t SETUP_UNPLUG_MS = 5000;       // no good read this long = unplugg
 // a change is measured from the last values sent. When any probe has moved
 // REPORT_DELTA_C since the last report, or REPORT_MAX_MS have passed, every probe
 // with a good reading is reported, all in the same cycle (each endpoint sends its
-// own Report Attributes command).
+// own Report Attributes command). The reports go straight to the hub (see
+// reportToHub()), so they don't depend on bindings, and every probe is reported as
+// soon as the board (re)joins.
 const float    REPORT_DELTA_C = 0.5 / 1.8;        // 0.5 °F
 const uint32_t REPORT_MAX_MS  = 5UL * 60 * 1000;  // at least every 5 min
 
@@ -271,6 +273,38 @@ static void setRelay(uint8_t r, bool on) {
                                ESP_ZB_ZCL_ATTR_ON_OFF_ON_OFF_ID, &on, false);
   esp_zb_zcl_on_off_cmd_req(&cmd);
   esp_zb_lock_release();
+}
+
+// Send a Report Attributes command for one attribute of endpoint ep, with its
+// current value, straight to the hub (coordinator 0x0000, endpoint 1), as
+// setRelay() does for the On/Off commands. The library's report functions send to
+// the bindings instead, and the board's binding table can be emptied (a Zigbee
+// network rebuild did that) or fill up (it holds 16 entries), so nothing here
+// depends on it. No default response is asked for: the hub would send one for
+// every report, doubling the traffic, and the APS layer already acknowledges it.
+static void reportToHub(uint8_t ep, uint16_t cluster, uint16_t attr) {
+  if (!Zigbee.connected()) return;
+
+  esp_zb_zcl_report_attr_cmd_t cmd;
+  memset(&cmd, 0, sizeof(cmd));
+  cmd.zcl_basic_cmd.src_endpoint = ep;
+  cmd.zcl_basic_cmd.dst_endpoint = 1;
+  cmd.zcl_basic_cmd.dst_addr_u.addr_short = 0x0000;
+  cmd.address_mode = ESP_ZB_APS_ADDR_MODE_16_ENDP_PRESENT;
+  cmd.clusterID = cluster;
+  cmd.attributeID = attr;
+  cmd.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_CLI;
+  cmd.manuf_specific = 0;
+  cmd.dis_default_resp = 1;
+
+  esp_zb_lock_acquire(portMAX_DELAY);
+  esp_err_t err = esp_zb_zcl_report_attr_cmd_req(&cmd);
+  esp_zb_lock_release();
+  if (err != ESP_OK) log_w("report from endpoint %u failed: %s", ep, esp_err_to_name(err));
+}
+
+static void reportTemp(uint8_t p) {
+  reportToHub(10 + p, ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID);
 }
 
 bool displayOk = false;
@@ -723,15 +757,20 @@ static void readProbes(OneWire32 &ds, Snapshot &s) {
 
   static float sentTemp[sizeof(probes) / sizeof(*probes)];  // values in the last report
   static uint32_t sentAt = 0;                                // millis() of the last report
-  static bool sentOnce = false;
+  static bool sentOnce = false;   // reported since the last (re)join
+  static bool wasConnected = false;
+  bool connected = Zigbee.connected();
+  if (connected && !wasConnected) sentOnce = false;  // (re)joined: report everything
+  wasConnected = connected;
+
   bool due = !sentOnce || millis() - sentAt >= REPORT_MAX_MS;
   for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
     if (s.ok[p] && fabsf(s.temp[p] - sentTemp[p]) >= REPORT_DELTA_C) due = true;
   }
-  if (due && Zigbee.connected()) {  // not joined yet: report once it is
+  if (due && connected) {  // not joined yet: report once it is
     for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
       if (!s.ok[p]) continue;
-      zbTemps[p]->reportTemperature();
+      reportTemp(p);
       sentTemp[p] = s.temp[p];
     }
     sentAt = millis();
@@ -1017,14 +1056,8 @@ void setup() {
     xTaskCreate(safety_task, "safety", 4096, NULL, 11, &safetyTask);
   }
 
-  // Set reporting interval for temperature measurement in seconds, must be called after Zigbee.begin()
-  // min_interval and max_interval in seconds, delta in °C
-  // if min = 1 and max = 0, reporting is sent only when temperature changes by delta
-  // if min = 0 and max = 10, reporting is sent every 10 seconds or temperature changes by delta
-  // if min = 0, max = 10 and delta = 0, reporting is sent every 10 seconds regardless of temperature change
-  for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
-    zbTemps[p]->setReporting(1, 0, 1);
-  }
+  // No setReporting() here: the stack's own temperature reporting isn't used (it
+  // goes through the bindings). readProbes() sends every report itself.
 }
 
 
@@ -1059,7 +1092,7 @@ void loop() {
       }
     }
     for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
-      zbTemps[p]->reportTemperature();
+      reportTemp(p);
     }
   }
   delay(100);

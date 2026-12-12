@@ -19,6 +19,9 @@
  * output changes (a command from here, a purge, a safety check, or rejoining),
  * it sends an On/Off command from that output's endpoint to the hub, and parse()
  * turns it into the child's switch event.
+ *
+ * The board sends the temperature reports itself, also straight to the hub (no
+ * bindings): on a change, at least every 5 min, and all of them when it (re)joins.
  */
 
 import hubitat.zigbee.zcl.DataType
@@ -80,24 +83,19 @@ void resetChildNames() {
     }
 }
 
+// The board sends everything straight to the hub, so nothing needs binding, and
+// nothing needs to be configured again after a power loss or a Zigbee network
+// rebuild. Configure only turns off the stack's own reporting (a maximum interval
+// of 0xFFFF turns reporting off), which older versions of this driver set up and
+// which would send duplicates of the board's reports through any bindings left on
+// the board. Running it again is harmless.
 List<String> configure() {
     createChildren()
     List<String> cmds = []
     ENDPOINTS.each { Integer ep ->
-        String epHex = zigbee.convertToHexString(ep, 2)
-        // Bind this endpoint's temperature cluster to the hub
-        cmds += "zdo bind 0x${device.deviceNetworkId} 0x${epHex} 0x01 0x0402 {${device.zigbeeId}} {}"
-        cmds += "delay 200"
-        // Report every 10 s to 10 min, on a change of 0.5 °C (50 = 0.50 in hundredths)
-        cmds += zigbee.configureReporting(0x0402, 0x0000, DataType.INT16, 10, 600, 50, [destEndpoint: ep])
+        cmds += zigbee.configureReporting(0x0402, 0x0000, DataType.INT16, 0, 0xFFFF, null, [destEndpoint: ep])
     }
     RELAY_ENDPOINTS.each { Integer ep ->
-        String epHex = zigbee.convertToHexString(ep, 2)
-        // Bind this endpoint's on/off cluster to the hub
-        cmds += "zdo bind 0x${device.deviceNetworkId} 0x${epHex} 0x01 0x0006 {${device.zigbeeId}} {}"
-        cmds += "delay 200"
-        // Don't report On/Off (a maximum interval of 0xFFFF turns reporting off): the
-        // board sends On/Off commands instead (see the header comment)
         cmds += zigbee.configureReporting(0x0006, 0x0000, DataType.BOOLEAN, 0, 0xFFFF, null, [destEndpoint: ep])
     }
     cmds += refresh()
