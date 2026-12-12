@@ -21,7 +21,8 @@
  * turns it into the child's switch event.
  *
  * The board sends the temperature reports itself, also straight to the hub (no
- * bindings): on a change, at least every 5 min, and all of them when it (re)joins.
+ * bindings): each probe on its own, when it changes, at least every 5 min, and all
+ * of them when the board (re)joins. Only changed values become events.
  */
 
 import hubitat.zigbee.zcl.DataType
@@ -34,7 +35,7 @@ metadata {
         command "resetChildNames"
     }
     preferences {
-        input name: "logEnable", type: "bool", title: "Enable debug logging", defaultValue: true
+        input name: "logEnable", type: "bool", title: "Enable debug logging (turns itself off after 30 min)", defaultValue: false
     }
 }
 
@@ -49,6 +50,13 @@ void installed() {
 
 void updated() {
     createChildren()
+    unschedule("logsOff")
+    if (logEnable) runIn(1800, "logsOff")
+}
+
+void logsOff() {
+    log.info "${device.displayName}: debug logging turned off"
+    device.updateSetting("logEnable", [value: "false", type: "bool"])
 }
 
 String childDni(Integer ep) {
@@ -174,6 +182,12 @@ void handleSwitch(Integer ep, String valueHex) {
         return
     }
     String value = (Integer.parseInt(valueHex, 16) != 0) ? "on" : "off"
+    // Pass on only changes. The board sends an On/Off command for every command it
+    // gets, even one that changes nothing, and the hub would drop the repeated
+    // event anyway, but the child would still log it.
+    if (child.currentValue("switch") == value) {
+        return
+    }
     child.parse([[name: "switch", value: value,
                   descriptionText: "${child.displayName} was turned ${value}"]])
 }
@@ -192,6 +206,11 @@ void handleTemperature(Integer ep, String valueHex) {
     String scale = location.temperatureScale
     BigDecimal t = (scale == "F") ? celsius * 9 / 5 + 32 : celsius
     t = t.setScale(1, BigDecimal.ROUND_HALF_UP)
+    // Pass on only changes (a heartbeat report usually repeats the last value)
+    def current = child.currentValue("temperature")
+    if (current != null && (current as BigDecimal) == t) {
+        return
+    }
     child.parse([[name: "temperature", value: t, unit: "°${scale}",
                   descriptionText: "${child.displayName} temperature is ${t}°${scale}"]])
 }

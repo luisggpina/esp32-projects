@@ -82,15 +82,18 @@ enum : uint8_t { P_OUTSIDE, P_TOP, P_BOTTOM, P_HEATER };  // indices into probes
 const float    SETUP_DELTA_C   = 2.0 / 1.8;  // 2 °F: a change this big picks the probe
 const uint32_t SETUP_UNPLUG_MS = 5000;       // no good read this long = unplugged
 
-// Temperature reports to the hub are sent by readProbes(), not left to the stack, so
-// a change is measured from the last values sent. When any probe has moved
-// REPORT_DELTA_C since the last report, or REPORT_MAX_MS have passed, every probe
-// with a good reading is reported, all in the same cycle (each endpoint sends its
-// own Report Attributes command). The reports go straight to the hub (see
-// reportToHub()), so they don't depend on bindings, and every probe is reported as
-// soon as the board (re)joins.
+// Temperature reports to the hub are sent by readProbes(), not left to the stack,
+// and each probe is reported on its own: only a probe that has moved REPORT_DELTA_C
+// since its last report is reported, at most once every REPORT_MIN_MS. A change
+// held back by that limit is sent with the probe's current value once the limit is
+// up, unless the probe has come back within REPORT_DELTA_C of what was last sent.
+// A probe that hasn't been reported for REPORT_MAX_MS is reported anyway (a
+// heartbeat, so a lost report doesn't leave the hub wrong for long). The reports go
+// straight to the hub (see reportToHub()), so they don't depend on bindings, and
+// every probe is reported as soon as the board (re)joins.
 const float    REPORT_DELTA_C = 0.5 / 1.8;        // 0.5 °F
-const uint32_t REPORT_MAX_MS  = 5UL * 60 * 1000;  // at least every 5 min
+const uint32_t REPORT_MIN_MS  = 30UL * 1000;      // at most every 30 s per probe
+const uint32_t REPORT_MAX_MS  = 5UL * 60 * 1000;  // at least every 5 min per probe
 
 // Probe setup: ask for each role in turn (outside, water top, water bottom). The
 // first unassigned probe that changes by more than 2 °F, or stops answering for 5 s
@@ -755,27 +758,33 @@ static void readProbes(OneWire32 &ds, Snapshot &s) {
     }
   }
 
-  static float sentTemp[sizeof(probes) / sizeof(*probes)];  // values in the last report
-  static uint32_t sentAt = 0;                                // millis() of the last report
-  static bool sentOnce = false;   // reported since the last (re)join
+  const uint8_t N = sizeof(probes) / sizeof(*probes);
+  static float    sentTemp[N];   // value in each probe's last report
+  static uint32_t sentAt[N];     // millis() of each probe's last report
+  static bool     sent[N];       // reported since the last (re)join
   static bool wasConnected = false;
   bool connected = Zigbee.connected();
-  if (connected && !wasConnected) sentOnce = false;  // (re)joined: report everything
-  wasConnected = connected;
-
-  bool due = !sentOnce || millis() - sentAt >= REPORT_MAX_MS;
-  for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
-    if (s.ok[p] && fabsf(s.temp[p] - sentTemp[p]) >= REPORT_DELTA_C) due = true;
+  if (connected && !wasConnected) {  // (re)joined: report every probe
+    for (uint8_t p = 0; p < N; p++) sent[p] = false;
   }
-  if (due && connected) {  // not joined yet: report once it is
-    for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
-      if (!s.ok[p]) continue;
+  wasConnected = connected;
+  if (!connected) {  // not joined yet: report once it is
+    xQueueOverwrite(snapQ, &s);
+    return;
+  }
+
+  uint32_t now = millis();
+  for (uint8_t p = 0; p < N; p++) {
+    if (!s.ok[p]) continue;
+    uint32_t since = now - sentAt[p];
+    bool changed = fabsf(s.temp[p] - sentTemp[p]) >= REPORT_DELTA_C;
+    if (!sent[p] || since >= REPORT_MAX_MS || (changed && since >= REPORT_MIN_MS)) {
       reportTemp(p);
+      log_d("%s reported: %.2f°C", probes[p].label, s.temp[p]);
       sentTemp[p] = s.temp[p];
+      sentAt[p] = now;
+      sent[p] = true;
     }
-    sentAt = millis();
-    sentOnce = true;
-    log_d("Temperatures reported to the hub");
   }
 
   xQueueOverwrite(snapQ, &s);  // publish this cycle's snapshot to all readers
