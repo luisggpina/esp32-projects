@@ -164,16 +164,14 @@ void resetChildNames() {
 
 // The board sends everything straight to the hub, so nothing needs binding, and
 // nothing needs to be configured again after a power loss or a Zigbee network
-// rebuild. Configure only turns off the stack's own reporting (a maximum interval
-// of 0xFFFF turns reporting off), which older versions of this driver set up and
-// which would send duplicates of the board's reports through any bindings left on
-// the board. Running it again is harmless.
+// rebuild. Don't configure reporting for the temperatures or the settings: the
+// board sets that up itself at every boot (see noAutoReporting() in hot-tub.ino),
+// and its reports fail without it. On/Off reporting stays off (a maximum interval
+// of 0xFFFF turns reporting off); the board sends On/Off commands instead.
+// Configure also writes all the settings. Running it again is harmless.
 List<String> configure() {
     createChildren()
     List<String> cmds = []
-    ENDPOINTS.each { Integer ep ->
-        cmds += zigbee.configureReporting(0x0402, 0x0000, DataType.INT16, 0, 0xFFFF, null, [destEndpoint: ep])
-    }
     RELAY_ENDPOINTS.each { Integer ep ->
         cmds += zigbee.configureReporting(0x0006, 0x0000, DataType.BOOLEAN, 0, 0xFFFF, null, [destEndpoint: ep])
     }

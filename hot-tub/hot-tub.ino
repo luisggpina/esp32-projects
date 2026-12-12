@@ -318,6 +318,48 @@ static void setRelay(uint8_t r, bool on) {
   esp_zb_lock_release();
 }
 
+// The stack only sends a Report Attributes command for an attribute that has an
+// entry in its reporting table (the one Configure Reporting fills in); for any
+// other attribute, esp_zb_zcl_report_attr_cmd_req() fails an assertion and the
+// board reboots. This makes sure the entry exists, with no periodic reports (a
+// maximum interval of 0) and a reportable change so large it's never reached
+// (every byte 0x7F: about 326 °C for a temperature, 3.4e38 for a float), so the
+// stack never reports anything by itself: every report comes from reportToHub().
+// Call it with the Zigbee lock held. With overwrite, it replaces an existing
+// entry (at boot, to undo reporting that an older driver configured). Returns
+// whether the entry is there.
+static bool noAutoReporting(uint8_t ep, uint16_t cluster, uint16_t attr, bool overwrite) {
+  esp_zb_zcl_attr_location_info_t loc = {};
+  loc.endpoint_id = ep;
+  loc.cluster_id = cluster;
+  loc.cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE;
+  loc.manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC;
+  loc.attr_id = attr;
+  if (!overwrite && esp_zb_zcl_find_reporting_info(loc) != nullptr) return true;
+
+  esp_zb_zcl_reporting_info_t info;
+  memset(&info, 0, sizeof(info));
+  info.direction = ESP_ZB_ZCL_CMD_DIRECTION_TO_SRV;
+  info.ep = ep;
+  info.cluster_id = cluster;
+  info.cluster_role = ESP_ZB_ZCL_CLUSTER_SERVER_ROLE;
+  info.attr_id = attr;
+  info.u.send_info.min_interval = 1;
+  info.u.send_info.max_interval = 0;
+  info.u.send_info.def_min_interval = 1;
+  info.u.send_info.def_max_interval = 0;
+  memset(info.u.send_info.delta.data_buf, 0x7F, sizeof(info.u.send_info.delta.data_buf));
+  info.dst.profile_id = ESP_ZB_AF_HA_PROFILE_ID;
+  info.manuf_code = ESP_ZB_ZCL_ATTR_NON_MANUFACTURER_SPECIFIC;
+  esp_err_t err = esp_zb_zcl_update_reporting_info(&info);
+  if (err != ESP_OK) {
+    log_e("reporting entry for endpoint %u failed: %s", ep, esp_err_to_name(err));
+    return false;
+  }
+  if (!overwrite) log_w("reporting entry for endpoint %u was missing, added it", ep);
+  return true;
+}
+
 // Send a Report Attributes command for one attribute of endpoint ep, with its
 // current value, straight to the hub (coordinator 0x0000, endpoint 1), as
 // setRelay() does for the On/Off commands. The library's report functions send to
@@ -341,7 +383,8 @@ static void reportToHub(uint8_t ep, uint16_t cluster, uint16_t attr) {
   cmd.dis_default_resp = 1;
 
   esp_zb_lock_acquire(portMAX_DELAY);
-  esp_err_t err = esp_zb_zcl_report_attr_cmd_req(&cmd);
+  // Without a reporting entry, esp_zb_zcl_report_attr_cmd_req() asserts
+  esp_err_t err = noAutoReporting(ep, cluster, attr, false) ? esp_zb_zcl_report_attr_cmd_req(&cmd) : ESP_FAIL;
   esp_zb_lock_release();
   if (err != ESP_OK) log_w("report from endpoint %u failed: %s", ep, esp_err_to_name(err));
 }
@@ -1212,6 +1255,18 @@ void setup() {
   // once the board joins (see handleSettings())
   for (uint8_t i = 0; i < N_SETTINGS; i++) setSettingAttr(i);
 
+  // Every attribute the board reports needs a reporting entry (see
+  // noAutoReporting()). Replace whatever is there, so the stack never reports by
+  // itself, whatever an older driver configured.
+  esp_zb_lock_acquire(portMAX_DELAY);
+  for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
+    noAutoReporting(10 + p, ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID, true);
+  }
+  for (uint8_t i = 0; i < N_SETTINGS; i++) {
+    noAutoReporting(SETTINGS_EP + i, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, true);
+  }
+  esp_zb_lock_release();
+
   // One-slot mailbox for Snapshot; see the comment at struct Snapshot.
   snapQ = xQueueCreate(1, sizeof(Snapshot));
   if (!snapQ) { log_e("snapshot queue alloc failed"); ESP.restart(); }
@@ -1243,7 +1298,8 @@ void setup() {
   }
 
   // No setReporting() here: the stack's own temperature reporting isn't used (it
-  // goes through the bindings). readProbes() sends every report itself.
+  // goes through the bindings; see noAutoReporting()). readProbes() sends every
+  // report itself.
 }
 
 
