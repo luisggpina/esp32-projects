@@ -100,10 +100,6 @@ enum : uint8_t {  // indices into settings[]; each on threshold right before its
 const uint8_t N_SETTINGS = sizeof(settings) / sizeof(*settings);
 const uint8_t SETTINGS_EP = 19;  // endpoint of settings[0]
 
-static float setting(uint8_t i) { return settings[i].value; }
-static uint32_t settingMs(uint8_t i) { return (uint32_t)(setting(i) * 1000); }  // a setting in s
-static float toC(float f) { return (f - 32.0f) / 1.8f; }
-
 // One entry per probe role. The addresses are assigned by probe setup and kept in
 // flash (see loadProbes()); an entry left at 0 has no probe.
 struct Probe {
@@ -261,6 +257,11 @@ static void saveMaintenance(bool on) {
 // start together.
 const uint32_t PURGE_GAP_MS  = 2000;   // heater off -> big pump on
 
+// (Functions go below the structs: Arduino puts its generated prototypes right
+// before the sketch's first function, and they use Snapshot and Candidate.)
+static float setting(uint8_t i) { return settings[i].value; }
+static uint32_t settingMs(uint8_t i) { return (uint32_t)(setting(i) * 1000); }  // a setting in s
+static float toC(float f) { return (f - 32.0f) / 1.8f; }
 static uint32_t purgeIdleMs() { return (uint32_t)(setting(S_PURGE_IDLE_H) * 3600) * 1000; }
 
 // Freeze protection: below S_FREEZE_ON_F (35 °F) outside, the circulation pump is
