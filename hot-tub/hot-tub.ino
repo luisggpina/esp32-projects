@@ -26,6 +26,11 @@
  *   14-16  On/Off for the big pump, circulation pump and heater (relays[])
  *   17     On/Off for the screen (no relay)
  *   18     On/Off for maintenance mode (no relay)
+ *   19-27  Analog Output, one per entry in settings[] (written by the hub)
+ *
+ * Everything the board sends goes straight to the hub (coordinator 0x0000,
+ * endpoint 1), so nothing depends on bindings, and nothing needs configuring again
+ * after a power loss or a Zigbee network rebuild.
  *
  * Wiring:
  *   D2     1-Wire bus for all four DS18B20s, 4.7k pull-up to 3V3
@@ -62,6 +67,43 @@ U8G2_SH1106_128X64_NONAME_F_HW_I2C u8g2(U8G2_R0, U8X8_PIN_NONE);
 /* Zigbee temperature sensor configuration */
 uint8_t button = BOOT_PIN;
 
+// Settings Hubitat can change, one Analog Output endpoint each (settings[i] ->
+// endpoint 19 + i), kept in flash (NVS) so the board keeps them across reboots and
+// power loss and works without the hub. They're in the units the hub uses. Every
+// value is rounded to its step and clamped to its range when it's loaded or
+// written, whatever the hub sends, and an off threshold always stays at least
+// 0.5 °F past its on threshold: writing an on threshold moves its off threshold if
+// needed, and an off threshold can't be written past its on threshold. The board
+// reports each value it applies back to the hub. The tasks read them while loop()
+// writes them, hence the atomics.
+// Keep the order in sync with SETTINGS in hubitat_driver.groovy.
+struct Setting {
+  const char *key;  // NVS key, at most 15 characters
+  float min, max, step, def;
+  std::atomic<float> value;
+};
+Setting settings[] = {
+  {"purgeIdleH",  1,    24,    1,   4,   4},    // purge a pump idle this long (h)
+  {"purgeRunS",   10,   300,   1,   30,  30},   // for this long (s)
+  {"freezeOnF",   33,   50,    0.1, 35,  35},   // freeze protection on below (°F)
+  {"freezeOffF",  33.5, 55,    0.1, 36,  36},   // and off above (°F)
+  {"hotOnF",      80,   110,   0.1, 110, 110},  // over-temperature on at or above (°F)
+  {"hotOffF",     70,   109.5, 0.1, 108, 108},  // and off below (°F)
+  {"reportDF",    0.1,  5,     0.1, 0.5, 0.5},  // report a probe that changed this much (°F)
+  {"reportMinS",  0,    600,   1,   30,  30},   // at most this often per probe (s, 0 = every reading)
+  {"reportMaxS",  0,    3600,  1,   300, 300},  // and at least this often (s, 0 = never)
+};
+enum : uint8_t {  // indices into settings[]; each on threshold right before its off one
+  S_PURGE_IDLE_H, S_PURGE_RUN_S, S_FREEZE_ON_F, S_FREEZE_OFF_F,
+  S_HOT_ON_F, S_HOT_OFF_F, S_REPORT_DELTA_F, S_REPORT_MIN_S, S_REPORT_MAX_S,
+};
+const uint8_t N_SETTINGS = sizeof(settings) / sizeof(*settings);
+const uint8_t SETTINGS_EP = 19;  // endpoint of settings[0]
+
+static float setting(uint8_t i) { return settings[i].value; }
+static uint32_t settingMs(uint8_t i) { return (uint32_t)(setting(i) * 1000); }  // a setting in s
+static float toC(float f) { return (f - 32.0f) / 1.8f; }
+
 // One entry per probe role. The addresses are assigned by probe setup and kept in
 // flash (see loadProbes()); an entry left at 0 has no probe.
 struct Probe {
@@ -83,17 +125,15 @@ const float    SETUP_DELTA_C   = 2.0 / 1.8;  // 2 °F: a change this big picks t
 const uint32_t SETUP_UNPLUG_MS = 5000;       // no good read this long = unplugged
 
 // Temperature reports to the hub are sent by readProbes(), not left to the stack,
-// and each probe is reported on its own: only a probe that has moved REPORT_DELTA_C
-// since its last report is reported, at most once every REPORT_MIN_MS. A change
-// held back by that limit is sent with the probe's current value once the limit is
-// up, unless the probe has come back within REPORT_DELTA_C of what was last sent.
-// A probe that hasn't been reported for REPORT_MAX_MS is reported anyway (a
-// heartbeat, so a lost report doesn't leave the hub wrong for long). The reports go
-// straight to the hub (see reportToHub()), so they don't depend on bindings, and
-// every probe is reported as soon as the board (re)joins.
-const float    REPORT_DELTA_C = 0.5 / 1.8;        // 0.5 °F
-const uint32_t REPORT_MIN_MS  = 30UL * 1000;      // at most every 30 s per probe
-const uint32_t REPORT_MAX_MS  = 5UL * 60 * 1000;  // at least every 5 min per probe
+// and each probe is reported on its own: only a probe that has moved the report
+// delta (S_REPORT_DELTA_F) since its last report is reported, at most once every
+// S_REPORT_MIN_S. A change held back by that limit is sent with the probe's current
+// value once the limit is up, unless the probe has come back within the delta of
+// what was last sent. A probe that hasn't been reported for S_REPORT_MAX_S is
+// reported anyway (a heartbeat, so a lost report doesn't leave the hub wrong for
+// long; 0 turns it off). The reports go straight to the hub (see reportToHub()), so
+// they don't depend on bindings, and every probe is reported as soon as the board
+// (re)joins.
 
 // Probe setup: ask for each role in turn (outside, water top, water bottom). The
 // first unassigned probe that changes by more than 2 °F, or stops answering for 5 s
@@ -211,30 +251,29 @@ static void saveMaintenance(bool on) {
   prefs.end();
 }
 
-// Purge: if the big pump hasn't run for 4 h, run it for 30 s with the heater off,
-// to keep it from sticking. The heater is left off afterwards. Any command from
+// Purge: if the big pump hasn't run for the purge interval (S_PURGE_IDLE_H, 4 h by
+// default), run it for the purge time (S_PURGE_RUN_S, 30 s) with the heater off, to
+// keep it from sticking. The heater is left off afterwards. Any command from
 // Hubitat ends a purge: the big pump goes off, and the command runs 1 s later.
 // The circulation pump gets the same purge, without touching the heater (its flow
 // alone doesn't fire the heater), and afterwards goes back to what Hubitat last
-// asked for. Its first purge is 2 h after boot, so the two don't start together.
-const uint32_t PURGE_IDLE_MS = 4UL * 60 * 60 * 1000;
+// asked for. Its first purge is half an interval after boot, so the two don't
+// start together.
 const uint32_t PURGE_GAP_MS  = 2000;   // heater off -> big pump on
-const uint32_t PURGE_RUN_MS  = 30000;
 
-// Freeze protection: below 35 °F outside, the circulation pump is forced on and
-// Hubitat can't turn it off; above 36 °F it's released, and goes back to what
-// Hubitat last asked for. With no good outside reading for 5 min, assume it's
-// freezing.
-const float    FREEZE_ON_C     = (35.0 - 32.0) / 1.8;
-const float    FREEZE_OFF_C    = (36.0 - 32.0) / 1.8;
+static uint32_t purgeIdleMs() { return (uint32_t)(setting(S_PURGE_IDLE_H) * 3600) * 1000; }
+
+// Freeze protection: below S_FREEZE_ON_F (35 °F) outside, the circulation pump is
+// forced on and Hubitat can't turn it off; above S_FREEZE_OFF_F (36 °F) it's
+// released, and goes back to what Hubitat last asked for. With no good outside
+// reading for 5 min, assume it's freezing.
 const uint32_t FREEZE_STALE_MS = 5UL * 60 * 1000;
 
-// Over-temperature: at or above 110 °F at the water top, the big pump is turned off
-// (no flow, so the heater stops), and Hubitat can't turn it on again until the top is
-// below 108 °F. After that it stays off until Hubitat turns it on. With no good water
-// top reading for 5 min, assume it's too hot.
-const float    HOT_ON_C     = (110.0 - 32.0) / 1.8;
-const float    HOT_OFF_C    = (108.0 - 32.0) / 1.8;
+// Over-temperature: at or above S_HOT_ON_F (110 °F, the most it can be set to) at
+// the water top, the big pump is turned off (no flow, so the heater stops), and
+// Hubitat can't turn it on again until the top is below S_HOT_OFF_F (108 °F). After
+// that it stays off until Hubitat turns it on. With no good water top reading for
+// 5 min, assume it's too hot.
 const uint32_t HOT_STALE_MS = 5UL * 60 * 1000;
 
 bool wasConnected = false;        // to spot a (re)join
@@ -308,6 +347,128 @@ static void reportToHub(uint8_t ep, uint16_t cluster, uint16_t attr) {
 
 static void reportTemp(uint8_t p) {
   reportToHub(10 + p, ESP_ZB_ZCL_CLUSTER_ID_TEMP_MEASUREMENT, ESP_ZB_ZCL_ATTR_TEMP_MEASUREMENT_VALUE_ID);
+}
+
+/************************ Settings *****************************/
+// One Analog Output endpoint per setting: settings[i] -> endpoint 19 + i
+ZigbeeAnalog zbSet1(19), zbSet2(20), zbSet3(21), zbSet4(22), zbSet5(23),
+             zbSet6(24), zbSet7(25), zbSet8(26), zbSet9(27);
+ZigbeeAnalog *zbSettings[] = {&zbSet1, &zbSet2, &zbSet3, &zbSet4, &zbSet5,
+                              &zbSet6, &zbSet7, &zbSet8, &zbSet9};
+static_assert(sizeof(zbSettings) / sizeof(*zbSettings) == N_SETTINGS,
+              "need one Zigbee endpoint per setting");
+
+// Writes from Hubitat arrive in the Zigbee task. The callbacks only keep the value
+// and set a bit; loop() applies them (clamping, flash, reporting back), so nothing
+// slow or that takes the Zigbee lock runs in the Zigbee task.
+std::atomic<float>    settingWrites[N_SETTINGS];
+std::atomic<uint32_t> settingsWritten{0};  // bit i: settings[i] was written
+
+template <uint8_t I> void onSettingWrite(float v) {
+  settingWrites[I] = v;
+  settingsWritten |= 1u << I;
+}
+void (*const settingCallbacks[])(float) = {
+  onSettingWrite<0>, onSettingWrite<1>, onSettingWrite<2>, onSettingWrite<3>, onSettingWrite<4>,
+  onSettingWrite<5>, onSettingWrite<6>, onSettingWrite<7>, onSettingWrite<8>,
+};
+static_assert(sizeof(settingCallbacks) / sizeof(*settingCallbacks) == N_SETTINGS,
+              "need one callback per setting");
+
+// v rounded and clamped for settings[i], kept past its on threshold if it's an off
+// threshold. A value that isn't a number (NaN) gets the default.
+static float clampSetting(uint8_t i, float v) {
+  const Setting &s = settings[i];
+  if (isnan(v)) v = s.def;
+  float k = roundf(1.0f / s.step);  // 10 for 0.1, so 35.3 rounds to the float nearest 35.3
+  v = roundf(v * k) / k;
+  v = constrain(v, s.min, s.max);
+  if (i == S_FREEZE_OFF_F) v = max(v, setting(S_FREEZE_ON_F) + 0.5f);
+  if (i == S_HOT_OFF_F)    v = min(v, setting(S_HOT_ON_F) - 0.5f);
+  return v;
+}
+
+// Load the settings from flash, in order, so each on threshold is loaded before
+// its off threshold is checked against it. Called in setup(), before the tasks start.
+static void loadSettings() {
+  Preferences prefs;
+  prefs.begin("settings", false);  // read-write: creates the namespace on first boot
+  for (uint8_t i = 0; i < N_SETTINGS; i++) {
+    float v = prefs.isKey(settings[i].key) ? prefs.getFloat(settings[i].key) : settings[i].def;
+    settings[i].value = clampSetting(i, v);
+    log_i("Setting %s = %g", settings[i].key, setting(i));
+  }
+  prefs.end();
+}
+
+static void saveSetting(uint8_t i) {
+  Preferences prefs;
+  prefs.begin("settings", false);
+  prefs.putFloat(settings[i].key, setting(i));
+  prefs.end();
+}
+
+// Put settings[i]'s value in its endpoint's attribute, where the hub reads it.
+// Setting the attribute here doesn't call the write callback (only writes from
+// the network do).
+static void setSettingAttr(uint8_t i) {
+  float v = setting(i);
+  esp_zb_lock_acquire(portMAX_DELAY);
+  esp_zb_zcl_set_attribute_val(SETTINGS_EP + i, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_CLUSTER_SERVER_ROLE,
+                               ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID, &v, false);
+  esp_zb_lock_release();
+}
+
+// ...and report it to the hub
+static void publishSetting(uint8_t i) {
+  setSettingAttr(i);
+  reportToHub(SETTINGS_EP + i, ESP_ZB_ZCL_CLUSTER_ID_ANALOG_OUTPUT, ESP_ZB_ZCL_ATTR_ANALOG_OUTPUT_PRESENT_VALUE_ID);
+}
+
+// Apply a value written by Hubitat to settings[i]: clamp it, keep it in flash if it
+// changed, and report what was applied (even if nothing changed, so the hub always
+// ends up with the board's value). Writing an on threshold can move its off
+// threshold, which is then saved and reported too.
+static void applySetting(uint8_t i, float requested) {
+  float old = setting(i);
+  float v = clampSetting(i, requested);
+  if (fabsf(v - requested) > settings[i].step / 100) {
+    log_w("Setting %s: %g isn't allowed, using %g", settings[i].key, requested, v);
+  }
+  settings[i].value = v;
+  if (v != old) {
+    log_i("Setting %s: %g -> %g", settings[i].key, old, v);
+    saveSetting(i);
+  }
+  publishSetting(i);
+
+  if (i == S_FREEZE_ON_F || i == S_HOT_ON_F) {
+    uint8_t off = i + 1;  // the off threshold follows its on threshold
+    float was = setting(off);
+    float now = clampSetting(off, was);
+    if (now != was) {
+      log_i("Setting %s: %g -> %g (follows %s)", settings[off].key, was, now, settings[i].key);
+      settings[off].value = now;
+      saveSetting(off);
+      publishSetting(off);
+    }
+  }
+}
+
+// Called from loop(): applies the writes from Hubitat, and reports every setting
+// each time the board (re)joins.
+static void handleSettings() {
+  static bool wasConnected = false;
+  bool connected = Zigbee.connected();
+  if (connected && !wasConnected) {
+    for (uint8_t i = 0; i < N_SETTINGS; i++) publishSetting(i);
+  }
+  wasConnected = connected;
+
+  uint32_t written = settingsWritten.exchange(0);
+  for (uint8_t i = 0; i < N_SETTINGS; i++) {
+    if (written & (1u << i)) applySetting(i, settingWrites[i]);
+  }
 }
 
 bool displayOk = false;
@@ -499,7 +660,7 @@ static void safety_task(void *arg) {
   uint32_t pumpLastOn = millis();   // last time the big pump was seen running
   bool circPurge = false;           // circulation pump purge running
   uint32_t circPurgeAt = 0;         // when it started
-  uint32_t circLastOn = millis() - PURGE_IDLE_MS / 2;  // last time the circ pump ran
+  uint32_t circLastOn = millis() - purgeIdleMs() / 2;  // last time the circ pump ran
   uint32_t lastDump = 0;
 
   bool freeze = false;              // freeze protection active
@@ -589,7 +750,7 @@ static void safety_task(void *arg) {
     // Purge steps
     switch (purge) {
       case PURGE_IDLE:
-        if (now - pumpLastOn >= PURGE_IDLE_MS) {
+        if (now - pumpLastOn >= purgeIdleMs()) {
           log_i("purge: heater off");
           setRelay(HEATER, false);
           purge = PURGE_GAP;
@@ -605,7 +766,7 @@ static void safety_task(void *arg) {
         }
         break;
       case PURGE_RUN:
-        if (now - purgeAt >= PURGE_RUN_MS) {
+        if (now - purgeAt >= settingMs(S_PURGE_RUN_S)) {
           log_i("purge: big pump off");
           setRelay(BIG_PUMP, false);
           purge = PURGE_IDLE;
@@ -615,12 +776,12 @@ static void safety_task(void *arg) {
 
     // Circulation pump purge
     if (relays[CIRC_PUMP].on || maint) circLastOn = now;
-    if (!circPurge && now - circLastOn >= PURGE_IDLE_MS) {
+    if (!circPurge && now - circLastOn >= purgeIdleMs()) {
       log_i("circ purge: circ pump on");
       setRelay(CIRC_PUMP, true);
       circPurge = true;
       circPurgeAt = now;
-    } else if (circPurge && now - circPurgeAt >= PURGE_RUN_MS) {
+    } else if (circPurge && now - circPurgeAt >= settingMs(S_PURGE_RUN_S)) {
       log_i("circ purge: done");
       circPurge = false;
       if (!freeze) setRelay(CIRC_PUMP, circWanted);  // freeze protection keeps it on
@@ -635,8 +796,8 @@ static void safety_task(void *arg) {
     bool stale = now - fs.at[P_OUTSIDE] >= FREEZE_STALE_MS;
     float outside = fs.temp[P_OUTSIDE];  // last good reading
     bool wasFreeze = freeze;
-    if (stale || outside < FREEZE_ON_C) freeze = true;
-    else if (outside > FREEZE_OFF_C)    freeze = false;
+    if (stale || outside < toC(setting(S_FREEZE_ON_F))) freeze = true;
+    else if (outside > toC(setting(S_FREEZE_OFF_F))) freeze = false;
     if (freeze != wasFreeze) {
       if (stale) log_w("freeze protection on (no outside reading for 5 min)");
       else       log_i("freeze protection %s (outside temperature)", freeze ? "on" : "off");
@@ -649,8 +810,8 @@ static void safety_task(void *arg) {
     bool topStale = now - fs.at[P_TOP] >= HOT_STALE_MS;
     float top = fs.temp[P_TOP];  // last good reading
     bool wasHot = hot;
-    if (topStale || top >= HOT_ON_C) hot = true;
-    else if (top < HOT_OFF_C)        hot = false;
+    if (topStale || top >= toC(setting(S_HOT_ON_F))) hot = true;
+    else if (top < toC(setting(S_HOT_OFF_F))) hot = false;
     if (hot != wasHot) {
       if (topStale) log_w("over-temperature on (no water top reading for 5 min)");
       else          log_i("over-temperature %s (water top temperature)", hot ? "on" : "off");
@@ -742,7 +903,7 @@ static bool newProbeOnBus(OneWire32 &ds) {
 }
 
 // Read the mapped probes, update and publish the snapshot, and report to the hub
-// when it's due (see REPORT_DELTA_C).
+// when it's due (see "Temperature reports" near the top).
 // The caller starts the conversion (ds.request() and the 750 ms wait).
 static void readProbes(OneWire32 &ds, Snapshot &s) {
   for (uint8_t p = 0; p < (sizeof(probes)/sizeof(*probes)); p++) {
@@ -774,11 +935,16 @@ static void readProbes(OneWire32 &ds, Snapshot &s) {
   }
 
   uint32_t now = millis();
+  float delta = setting(S_REPORT_DELTA_F) / 1.8f;  // °F difference -> °C
+  uint32_t minMs = settingMs(S_REPORT_MIN_S), maxMs = settingMs(S_REPORT_MAX_S);
   for (uint8_t p = 0; p < N; p++) {
     if (!s.ok[p]) continue;
     uint32_t since = now - sentAt[p];
-    bool changed = fabsf(s.temp[p] - sentTemp[p]) >= REPORT_DELTA_C;
-    if (!sent[p] || since >= REPORT_MAX_MS || (changed && since >= REPORT_MIN_MS)) {
+    // A small margin, so a probe that moved exactly the delta (in steps of
+    // 1/16 °C) isn't missed by rounding
+    bool changed = fabsf(s.temp[p] - sentTemp[p]) >= delta - 0.001f;
+    bool beat = maxMs != 0 && since >= maxMs;
+    if (!sent[p] || beat || (changed && since >= minMs)) {
       reportTemp(p);
       log_d("%s reported: %.2f°C", probes[p].label, s.temp[p]);
       sentTemp[p] = s.temp[p];
@@ -1000,6 +1166,7 @@ void setup() {
   }
   relays[MAINT].on = loadMaintenance();  // before the safety task starts
   if (relays[MAINT].on) log_w("maintenance mode on (kept from before the reboot)");
+  loadSettings();                        // before the tasks start
   zbRelay1.onPowerOutletChange([](bool on) { onRelayChange(0, on); });
   zbRelay2.onPowerOutletChange([](bool on) { onRelayChange(1, on); });
   zbRelay3.onPowerOutletChange([](bool on) { onRelayChange(2, on); });
@@ -1022,6 +1189,12 @@ void setup() {
     relays[r].ep->setManufacturerAndModel("Espressif", "ZigbeeTempSensor");
     Zigbee.addEndpoint(relays[r].ep);
   }
+  for (uint8_t i = 0; i < N_SETTINGS; i++) {
+    zbSettings[i]->setManufacturerAndModel("Espressif", "ZigbeeTempSensor");
+    zbSettings[i]->addAnalogOutput();
+    zbSettings[i]->onAnalogOutputChange(settingCallbacks[i]);
+    Zigbee.addEndpoint(zbSettings[i]);
+  }
 
   cmdQ = xQueueCreate(8, sizeof(RelayCmd));
   if (!cmdQ) { log_e("command queue alloc failed"); ESP.restart(); }
@@ -1034,6 +1207,9 @@ void setup() {
   } else {
     log_i("Zigbee started successfully!");
   }
+  // The endpoints hold the settings loaded from flash; they're reported to the hub
+  // once the board joins (see handleSettings())
+  for (uint8_t i = 0; i < N_SETTINGS; i++) setSettingAttr(i);
 
   // One-slot mailbox for Snapshot; see the comment at struct Snapshot.
   snapQ = xQueueCreate(1, sizeof(Snapshot));
@@ -1104,5 +1280,6 @@ void loop() {
       reportTemp(p);
     }
   }
+  handleSettings();
   delay(100);
 }
