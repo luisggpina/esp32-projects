@@ -22,9 +22,11 @@
  *   return      before the humidifier
  *   humidified  after the humidifier, before the furnace/AC
  *   supply      after the furnace/AC
- * and computes, on the board, the dew point at each probe and the differences
- * from the return and the humidified air to the supply (supply minus the other:
- * positive when heating, negative when cooling).
+ * and computes, on the board, the dew point at each probe, the temperature
+ * differences from the return and the humidified air to the supply, and the dew
+ * point differences from the return to the humidified air (what the humidifier
+ * adds) and to the supply. Every difference is downstream minus upstream: a
+ * temperature difference is positive when heating and negative when cooling.
  *
  * Zigbee endpoints:
  *   10-12  Temperature Measurement + Relative Humidity, one per probe (return,
@@ -32,8 +34,8 @@
  *   13-15  Temperature Measurement: dew point at each probe
  *   16     Temperature Measurement: supply - return temperature
  *   17     Temperature Measurement: supply - humidified temperature
- *   18     Temperature Measurement: supply - return dew point
- *   19     Temperature Measurement: supply - humidified dew point
+ *   18     Temperature Measurement: humidified - return dew point
+ *   19     Temperature Measurement: supply - return dew point
  *   20-25  Analog Output, one per entry in settings[] (written by the hub)
  * The differences are differences (°C here, °F = °C x 1.8 in the driver, no +32).
  * A value the board can't compute (no good reading from a probe it needs) is
@@ -170,13 +172,13 @@ Channel channels[] = {
   {"supply dew point",             15, false},
   {"supply - return temperature",     16, false},
   {"supply - humidified temperature", 17, false},
-  {"supply - return dew point",       18, false},
-  {"supply - humidified dew point",   19, false},
+  {"humidified - return dew point",   18, false},
+  {"supply - return dew point",       19, false},
 };
 enum : uint8_t {  // indices into channels[]
   C_RETURN_T, C_RETURN_RH, C_HUMID_T, C_HUMID_RH, C_SUPPLY_T, C_SUPPLY_RH,
   C_RETURN_DEW, C_HUMID_DEW, C_SUPPLY_DEW,
-  C_DT_RETURN, C_DT_HUMID, C_DDEW_RETURN, C_DDEW_HUMID,
+  C_DT_RETURN, C_DT_HUMID, C_DDEW_HUMID, C_DDEW_SUPPLY,
 };
 const uint8_t N_CHANNELS = sizeof(channels) / sizeof(*channels);
 
@@ -605,10 +607,11 @@ static void computeChannels(uint32_t now) {
   }
   ChannelState sr = max(ps[R_SUPPLY], ps[R_RETURN]);  // worst of the two
   ChannelState sh = max(ps[R_SUPPLY], ps[R_HUMID]);
+  ChannelState hr = max(ps[R_HUMID], ps[R_RETURN]);
   setChannel(C_DT_RETURN,   sr, t[R_SUPPLY] - t[R_RETURN]);
   setChannel(C_DT_HUMID,    sh, t[R_SUPPLY] - t[R_HUMID]);
-  setChannel(C_DDEW_RETURN, sr, dew[R_SUPPLY] - dew[R_RETURN]);
-  setChannel(C_DDEW_HUMID,  sh, dew[R_SUPPLY] - dew[R_HUMID]);
+  setChannel(C_DDEW_HUMID,  hr, dew[R_HUMID] - dew[R_RETURN]);   // what the humidifier adds
+  setChannel(C_DDEW_SUPPLY, sr, dew[R_SUPPLY] - dew[R_RETURN]);
 
   for (uint8_t c = 0; c < N_CHANNELS; c++) {
     if (channels[c].state != ST_UNKNOWN) setChannelAttr(channels[c], channels[c].state == ST_OK);

@@ -14,10 +14,13 @@ From those readings, the board itself computes:
 
 - the **dew point** at each probe;
 - **ΔT**, the temperature difference from the return and from the humidified air to the supply;
-- **Δ dew point**, the dew point difference for the same pairs.
+- **Δ dew point**, the dew point difference from the return to the humidified air (what the
+  humidifier adds) and from the return to the supply.
 
-The differences are always **supply minus the other**: positive when heating, negative
-when cooling (and Δ dew point goes negative when the AC is dehumidifying).
+The differences are always **downstream minus upstream**. ΔT is positive when heating and
+negative when cooling. Δ dew point (humidified − return) is positive when the humidifier
+is adding water, and Δ dew point (supply − return) goes negative when the AC is
+dehumidifying.
 
 Every value is its own child device in Hubitat. The probe wiring and the read and report
 rates are Hubitat preferences that the board keeps in flash, as in the hot tub.
@@ -157,8 +160,9 @@ a degree). That revision claims **−20–60 °C** and **5–95 %RH** (the origi
 - **Supply air while heating** is very dry, near or below the bottom of the DHT11's range, so its
   humidity there has little precision. That's why the humidified probe exists. Heating
   doesn't add or remove water, so while heating, the **humidified dew point** is the
-  supply's real dew point, and the supply dew point and the Δ dew points are mostly
-  noise. They mean something with the fan or AC running. The board accepts any low
+  supply's real dew point, and the supply dew point and Δ dew point (supply − return)
+  are mostly noise. They mean something with the fan or AC running. Δ dew point
+  (humidified − return) doesn't use the supply probe, so it holds up while heating. The board accepts any low
   humidity (even 0) as a reading, and computes the dew point with at least 1 %RH.
 - **Supply air with the AC on** reads near 100 %RH, which is expected.
 - **Dew point** inherits the humidity error: about ±1.5 °C (±3 °F) at 50 %RH from one
@@ -222,8 +226,8 @@ so nothing needs reconfiguring after a power loss or a Zigbee network rebuild.
 | 15 (0x0F) | Temperature | supply dew point |
 | 16 (0x10) | Temperature | ΔT supply − return |
 | 17 (0x11) | Temperature | ΔT supply − humidified |
-| 18 (0x12) | Temperature | Δ dew point supply − return |
-| 19 (0x13) | Temperature | Δ dew point supply − humidified |
+| 18 (0x12) | Temperature | Δ dew point humidified − return |
+| 19 (0x13) | Temperature | Δ dew point supply − return |
 | 20–25 (0x14–0x19) | Analog Output (0x000D) | Settings (see Preferences) |
 
 Endpoints 10–12 are the roles (return, humidified, supply), whatever pins their probes
@@ -271,7 +275,7 @@ Children:
 | return, humidified, supply | Generic Component Omni Sensor | `temperature`, `humidity` |
 | return/humidified/supply dew point | Generic Component Temperature Sensor | `temperature` |
 | ΔT (supply − return), ΔT (supply − humidified) | Generic Component Temperature Sensor | `temperature` (a difference) |
-| Δ dew point (supply − return), Δ dew point (supply − humidified) | Generic Component Temperature Sensor | `temperature` (a difference) |
+| Δ dew point (humidified − return), Δ dew point (supply − return) | Generic Component Temperature Sensor | `temperature` (a difference) |
 
 The names are in `CHILDREN` in the driver. They're only applied when a child is created,
 so after changing them, click **Reset Child Names**.

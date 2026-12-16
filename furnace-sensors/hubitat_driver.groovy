@@ -7,7 +7,7 @@
  *   - Temperature Measurement, computed on the board:
  *       0x0D-0x0F dew point at each probe
  *       0x10 supply - return temperature, 0x11 supply - humidified temperature
- *       0x12 supply - return dew point,   0x13 supply - humidified dew point
+ *       0x12 humidified - return dew point, 0x13 supply - return dew point
  *   - Analog Output (0x000D), one per setting: 0x14-0x19 (see SETTINGS)
  *
  * Creates one child per endpoint 0x0A-0x13: the probes use Hubitat's built-in
@@ -17,8 +17,9 @@
  * created; use Reset Child Names to apply the names to existing children.
  *
  * The differences are differences: in °F they're the °C difference x 1.8, without
- * the +32. They're supply minus the other, so positive when heating and negative
- * when cooling.
+ * the +32. They're downstream minus upstream: ΔT is positive when heating and
+ * negative when cooling, and Δ dew point (humidified - return) is what the
+ * humidifier adds.
  *
  * The board sends every report itself, straight to the hub (no bindings): each
  * value on its own, when it changes, at least every 5 min (by default), and all of
@@ -116,8 +117,8 @@ metadata {
     [ep: 0x0F, name: "supply dew point",                   kind: "temp"],
     [ep: 0x10, name: "ΔT (supply - return)",               kind: "delta"],
     [ep: 0x11, name: "ΔT (supply - humidified)",           kind: "delta"],
-    [ep: 0x12, name: "Δ dew point (supply - return)",      kind: "delta"],
-    [ep: 0x13, name: "Δ dew point (supply - humidified)",  kind: "delta"],
+    [ep: 0x12, name: "Δ dew point (humidified - return)",  kind: "delta"],
+    [ep: 0x13, name: "Δ dew point (supply - return)",      kind: "delta"],
 ]
 
 @groovy.transform.Field static final Map<String, String> CHILD_DRIVERS = [
